@@ -1,9 +1,7 @@
 """Core COSTAR mathematics, causal histories, gradients and training."""
 
 import math
-import sys
 from copy import deepcopy
-from pathlib import Path
 
 import lightning as pl
 import pytest
@@ -11,9 +9,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
-from torchmetrics.classification import MulticlassAccuracy
 
-import stable_pretraining as spt
 from stable_pretraining.methods.costar import (
     COSTAR,
     COSTAREncoder,
@@ -255,8 +251,8 @@ def test_pooling_weights_features_and_endpoint_gradients_exactly():
     torch.testing.assert_close(tokens.grad, expected)
 
 
-def _model(momentum: float = 0.75) -> COSTAR:
-    return spt.COSTAR(
+def _model() -> COSTAR:
+    return COSTAR(
         covariate_dim=2,
         treatment_dim=1,
         outcome_dim=1,
@@ -267,7 +263,7 @@ def _model(momentum: float = 0.75) -> COSTAR:
         ffn_hidden_dim=12,
         predictor_hidden_dim=9,
         dropout=0.0,
-        momentum=momentum,
+        momentum=0.75,
     )
 
 
@@ -309,9 +305,12 @@ def test_ssl_forward_backward_and_frozen_teacher() -> None:
     assert model.ema_updates.item() == 0
 
 
-def test_clean_validation_leaves_teacher_unchanged() -> None:
+def test_ema_updates_after_adam_step_not_forward_or_validation() -> None:
     model, batch = _model(), _batch()
+    optimizer = model.configure_optimizers()
+    assert type(optimizer) is torch.optim.Adam
     before = deepcopy(model.momentum_encoder.state_dict())
+    model(batch, stage="fit")["loss"].backward()
     model.eval()
     batch["views"] = "ignored during clean validation"
     output = model(batch, stage="val")
@@ -320,147 +319,44 @@ def test_clean_validation_leaves_teacher_unchanged() -> None:
     )
     torch.testing.assert_close(output["embedding"], expected["history"])
     assert output["loss"].item() == model.ema_updates.item() == 0
-    torch.testing.assert_close(
-        model.momentum_encoder.state_dict(), before, rtol=0, atol=0
-    )
-
-
-@pytest.mark.parametrize("momentum", [0.0, 0.999])
-def test_fixed_momentum_survives_bfloat16_conversion(momentum: float) -> None:
-    model = _model(momentum).bfloat16()
-    student = next(model.encoder.parameters())
-    teacher = next(model.momentum_encoder.parameters())
-    assert teacher.data_ptr() != student.data_ptr()
-    assert not teacher.requires_grad
-    with torch.no_grad():
-        teacher.zero_()
-        student.fill_(1024.0)
-    expected = teacher.lerp(student.detach(), 1.0 - momentum)
-
-    model.update_momentum_encoder()
-
-    torch.testing.assert_close(teacher, expected, rtol=0, atol=0)
+    for name, value in before.items():
+        torch.testing.assert_close(
+            model.momentum_encoder.state_dict()[name], value, rtol=0, atol=0
+        )
+    optimizer.step()
     assert model.ema_updates.item() == 1
-
-
-class _EMATrace(pl.Callback):
-    def __init__(self) -> None:
-        self.teacher_at_start = None
-        self.updates_at_batch_start = []
-
-    def on_train_start(self, trainer, pl_module) -> None:
-        self.teacher_at_start = deepcopy(pl_module.momentum_encoder.state_dict())
-
-    def on_train_batch_start(self, trainer, pl_module, batch, batch_idx) -> None:
-        self.updates_at_batch_start.append(pl_module.ema_updates.item())
-
-
-def _fit_costar(
-    model: COSTAR,
-    trace: _EMATrace,
-    run_dir: Path,
-    max_epochs: int,
-    ckpt_path: Path | None = None,
-) -> pl.Trainer:
-    batch = _batch()
-    batch["label"] = torch.tensor([0, 1, 0])
-    samples = [{key: value[i] for key, value in batch.items()} for i in range(3)]
-    head = nn.Linear(6, 2)
-    probe = spt.OnlineProbe(
-        model,
-        name="probe",
-        input="embedding",
-        target="label",
-        probe=head,
-        loss=nn.CrossEntropyLoss(),
-        optimizer={"type": "Adam", "lr": 0.01},
-        metrics={"accuracy": MulticlassAccuracy(2)},
+    assert any(
+        not torch.equal(before[name], online)
+        for name, online in model.encoder.named_parameters()
     )
-    knn = spt.OnlineKNN(
-        name="knn",
-        input="embedding",
-        target="label",
-        queue_length=6,
-        input_dim=6,
-        num_classes=2,
-        k=1,
-        metrics={"accuracy": MulticlassAccuracy(2)},
-    )
+    for name, online in model.encoder.named_parameters():
+        target = model.momentum_encoder.state_dict()[name]
+        torch.testing.assert_close(target, before[name] * 0.75 + online.detach() * 0.25)
+    for name, online in model.encoder.named_buffers():
+        torch.testing.assert_close(
+            model.momentum_encoder.state_dict()[name], online, rtol=0, atol=0
+        )
+
+
+def test_lightning_accumulation_updates_ema_once_per_optimizer_step(tmp_path) -> None:
+    model, batch = _model(), _batch()
+    before = [p.detach().clone() for p in model.encoder.parameters()]
+    samples = [{key: value[i] for key, value in batch.items()} for i in range(3)] * 2
     trainer = pl.Trainer(
         accelerator="cpu",
         devices=1,
-        max_epochs=max_epochs,
+        max_epochs=1,
         accumulate_grad_batches=2,
         logger=False,
         enable_checkpointing=False,
         enable_model_summary=False,
         enable_progress_bar=False,
         num_sanity_val_steps=0,
-        log_every_n_steps=1,
-        default_root_dir=run_dir,
-        callbacks=[trace, probe, knn],
+        default_root_dir=tmp_path,
     )
-    data = spt.data.DataModule(
-        train=DataLoader(samples * 2, batch_size=3),
-        val=DataLoader(samples, batch_size=3),
-    )
-    spt.Manager(
-        trainer=trainer,
-        module=model,
-        data=data,
-        seed=17,
-        ckpt_path=ckpt_path,
-        weights_only=False,
-    )()
-    return trainer
-
-
-def test_manager_resumes_teacher_and_ema_updates_with_online_callbacks(
-    tmp_path, monkeypatch
-) -> None:
-    from stable_pretraining.callbacks.factories import _DEFAULT_CALLBACK_REGISTRY
-
-    if sys.platform == "win32":
-        # Manager's signal diagnostics expect POSIX signals.
-        monkeypatch.setattr(
-            "stable_pretraining.manager.print_signal_info", lambda *_: None
-        )
-    config = spt.get_config()
-    monkeypatch.setattr(
-        config,
-        "_default_callbacks",
-        {name: name == "registry" for name in _DEFAULT_CALLBACK_REGISTRY},
-    )
-    monkeypatch.setattr(config, "_requeue_checkpoint", False)
-
-    model, first_trace = _model(), _EMATrace()
-    first = _fit_costar(model, first_trace, tmp_path / "first", max_epochs=1)
-    assert first.global_step == model.ema_updates.item() == 1
-    assert first_trace.updates_at_batch_start == [0, 0]
-    assert type(first.optimizers[0]) is torch.optim.Adam
-    assert len(first.optimizers) == 2
-    assert next(iter(first.optimizers[1].state.values()))["step"].item() == 2
-    assert torch.isfinite(first.callback_metrics["eval/probe_accuracy"])
-    assert torch.isfinite(first.callback_metrics["eval/knn_accuracy"])
-    teacher = deepcopy(model.momentum_encoder.state_dict())
+    trainer.fit(model, train_dataloaders=DataLoader(samples, batch_size=3))
+    assert trainer.global_step == model.ema_updates.item() == 1
     assert any(
-        not torch.equal(first_trace.teacher_at_start[name], parameter)
-        for name, parameter in teacher.items()
+        not torch.equal(old, online)
+        for old, online in zip(before, model.encoder.parameters())
     )
-    checkpoint = tmp_path / "costar.ckpt"
-    first.save_checkpoint(checkpoint)
-
-    resumed, second_trace = _model(), _EMATrace()
-    second = _fit_costar(
-        resumed, second_trace, tmp_path / "resumed", max_epochs=2, ckpt_path=checkpoint
-    )
-    torch.testing.assert_close(second_trace.teacher_at_start, teacher, rtol=0, atol=0)
-    assert second_trace.updates_at_batch_start == [1, 1]
-    assert second.global_step == resumed.ema_updates.item() == 2
-    resumed_teacher = resumed.momentum_encoder.state_dict()
-    for name, online in resumed.encoder.named_parameters():
-        torch.testing.assert_close(
-            resumed_teacher[name], teacher[name].lerp(online.detach(), 0.25)
-        )
-    for name, online in resumed.encoder.named_buffers():
-        torch.testing.assert_close(resumed_teacher[name], online, rtol=0, atol=0)

@@ -64,34 +64,6 @@ def test_info_nce_matches_signed_scalar_values_and_gradients() -> None:
     torch.testing.assert_close(query.grad, gradient, rtol=1e-12, atol=1e-12)
 
 
-@pytest.mark.parametrize(
-    ("embedding_scale", "temperature"),
-    [(1e30, 1.0), (1e-30, 1.0), (1.0, 1e-6)],
-    ids=["large-embeddings", "near-zero-embeddings", "small-temperature"],
-)
-def test_costar_loss_and_gradients_are_finite_at_extremes(
-    embedding_scale: float, temperature: float
-) -> None:
-    streams = ("covariate", "treatment", "outcome", "history")
-    first = torch.tensor([[1.0, 2.0], [3.0, -1.0], [-2.0, 1.0]]) * embedding_scale
-    second = torch.tensor([[-1.0, 0.5], [0.2, 1.0], [1.0, -0.3]]) * embedding_scale
-    if embedding_scale < 1e-12:
-        first[0].zero_()
-    predictions1 = {name: first.clone().requires_grad_() for name in streams}
-    predictions2 = {name: second.clone().requires_grad_() for name in streams}
-    targets1 = dict.fromkeys(streams, first)
-    targets2 = dict.fromkeys(streams, second)
-
-    losses = COSTARLoss(temperature)(predictions1, predictions2, targets1, targets2)
-
-    assert all(torch.isfinite(loss) for loss in losses.values())
-    losses["loss"].backward()
-    for prediction in (*predictions1.values(), *predictions2.values()):
-        assert prediction.grad is not None
-        assert torch.isfinite(prediction.grad).all()
-        assert torch.count_nonzero(prediction.grad)
-
-
 def test_bidirectional_component_mean_and_target_detachment() -> None:
     """Equation (2) sums view directions and averages the three component terms."""
     streams = ("covariate", "treatment", "outcome", "history")

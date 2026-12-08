@@ -308,20 +308,12 @@ def prepare_collection(collection: Any, destination: Path, seed: int) -> None:
                 np.save(stream, value, allow_pickle=False)
 
 
-def read_archive_collection(
-    source: Path, work_dir: Path, seed: int, convert: Callable[[Any], None]
-) -> None:
-    """Read one official cohort from the archive through a converter callback.
-
-    Args:
-        source: Official archive or its extracted directory.
-        work_dir: Existing directory for the temporary decompressed pickle.
-        seed: Published cohort to read.
-        convert: Handler that consumes the passive dataset without retaining views.
-    """
-    source = source.expanduser().resolve()
+def prepare_data(source: Path, output: Path, seed: int) -> Path:
+    """Read one official cohort and write only the factual training splits."""
+    source, output = source.expanduser().resolve(), output.expanduser().resolve()
     if not source.exists():
         raise FileNotFoundError(source)
+    output.mkdir(parents=True, exist_ok=False)
     member_name = f"{OFFICIAL_PREFIX}/{seed}/data/dataset_collection.pt"
 
     with ExitStack() as stack:
@@ -343,26 +335,17 @@ def read_archive_collection(
         print(f"Preparing seed {seed}...", flush=True)
         # Each .pt is a gzip pickle, with individual array payloads over 2 GB.
         temporary = stack.enter_context(
-            tempfile.TemporaryDirectory(prefix="raw-", dir=work_dir)
+            tempfile.TemporaryDirectory(prefix="raw-", dir=output)
         )
         raw = Path(temporary) / "dataset.pkl"
         with gzip.GzipFile(fileobj=stream) as decoded, raw.open("xb") as target:
             shutil.copyfileobj(decoded, target, length=8 * 1024 * 1024)
-        load_collection(raw, convert)
-
-
-def prepare_data(source: Path, output: Path, seed: int) -> Path:
-    """Read one official cohort and write only the factual training splits."""
-    source, output = source.expanduser().resolve(), output.expanduser().resolve()
-    if not source.exists():
-        raise FileNotFoundError(source)
-    output.mkdir(parents=True, exist_ok=False)
-    read_archive_collection(
-        source,
-        output,
-        seed,
-        lambda collection: prepare_collection(collection, output / f"seed{seed}", seed),
-    )
+        load_collection(
+            raw,
+            lambda collection: prepare_collection(
+                collection, output / f"seed{seed}", seed
+            ),
+        )
     return output
 
 

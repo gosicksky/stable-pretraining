@@ -275,11 +275,6 @@ Supervised
         in_features: 2048
         out_features: 1000
 
-COSTAR
-~~~~~~
-
-.. autofunction:: costar_forward
-
 Custom Forward Functions
 ------------------------
 
