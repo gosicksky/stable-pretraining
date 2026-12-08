@@ -1,14 +1,17 @@
 """COSTAR self-supervised pretraining for longitudinal histories."""
 
+from __future__ import annotations
+
+from collections.abc import Iterable
 from copy import deepcopy
 import math
-from typing import Any
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from ..backbone.mlp import MLP
+from ..backbone.utils import TeacherStudentWrapper
 from ..forward import costar_forward
 from ..losses.costar import COSTARLoss
 from ..module import Module
@@ -42,7 +45,8 @@ class COSTAR(Module):
         Inputs contain observed X/A_prev/Y, static features and prefix masks.
         Online receives gradients; the frozen teacher follows train/eval dropout.
         EMA runs only after successful optimizer steps. Future labels are ignored.
-        Negatives are process-local; optimizer-owning callbacks are unsupported.
+        Negatives are process-local. Online evaluation callbacks can use the
+        per-history ``embedding`` output.
     """
 
     def __init__(
@@ -67,7 +71,14 @@ class COSTAR(Module):
         jitter_std: float = 0.5,
         augmentation_probability: float = 0.5,
     ) -> None:
-        super().__init__(forward=costar_forward, hparams={})
+        super().__init__(
+            forward=costar_forward,
+            hparams={},
+            optim={
+                "optimizer": self._make_adam,
+                "scheduler": {"type": "ConstantLR", "factor": 1.0},
+            },
+        )
         self.save_hyperparameters()
         if not math.isfinite(momentum) or not 0 <= momentum < 1:
             raise ValueError("momentum must be finite and in [0,1).")
@@ -77,16 +88,22 @@ class COSTAR(Module):
             raise ValueError("weight_decay must be finite and nonnegative.")
         dimensions = (covariate_dim, treatment_dim, outcome_dim)
         strengths = (scale_std, shift_std, jitter_std)
-        self.automatic_optimization = True
-        self.encoder = COSTAREncoder(
-            *dimensions,
-            static_dim,
-            d_model,
-            num_heads,
-            num_layers,
-            max_relative_distance,
-            ffn_hidden_dim,
-            dropout,
+        self.backbone = TeacherStudentWrapper(
+            COSTAREncoder(
+                *dimensions,
+                static_dim,
+                d_model,
+                num_heads,
+                num_layers,
+                max_relative_distance,
+                ffn_hidden_dim,
+                dropout,
+            ),
+            warm_init=False,
+            base_ema_coefficient=momentum,
+            final_ema_coefficient=momentum,
+            share_at_zero=False,
+            update_with_callback=False,
         )
         self.pooling = COSTARPooling(
             *dimensions,
@@ -105,10 +122,19 @@ class COSTAR(Module):
             allow_missing_covariates=covariate_dim == 0,
         )
         self.costar_loss = COSTARLoss(temperature=temperature)
-        self.momentum_encoder = deepcopy(self.encoder).requires_grad_(False)
         self.momentum_pooling = deepcopy(self.pooling)
         self.momentum, self.lr, self.weight_decay = momentum, lr, weight_decay
         self.register_buffer("ema_updates", torch.zeros((), dtype=torch.long))
+
+    @property
+    def encoder(self) -> COSTAREncoder:
+        """Online encoder used for representation extraction and fine-tuning."""
+        return self.backbone.student
+
+    @property
+    def momentum_encoder(self) -> COSTAREncoder:
+        """Frozen encoder used as the EMA teacher."""
+        return self.backbone.teacher
 
     def encode(
         self,
@@ -126,7 +152,9 @@ class COSTAR(Module):
         Returns:
             Available component and global representations [B,D].
         """
-        tokens, _ = self.encoder(dynamic_history, static_features, valid_mask)
+        tokens, _ = self.backbone.forward_student(
+            dynamic_history, static_features, valid_mask
+        )
         return select_last_valid_representations(
             self.pooling(tokens, valid_mask), valid_mask
         )
@@ -139,54 +167,64 @@ class COSTAR(Module):
         valid_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Return detached teacher endpoints; inputs and streams match ``encode``."""
-        tokens, _ = self.momentum_encoder(dynamic_history, static_features, valid_mask)
+        tokens, _ = self.backbone.forward_teacher(
+            dynamic_history, static_features, valid_mask
+        )
         return select_last_valid_representations(
             self.momentum_pooling(tokens, valid_mask), valid_mask
         )
 
     @torch.no_grad()
     def update_momentum_encoder(self) -> None:
-        """Apply EMA and copy buffers; called once after each successful step."""
-        for target, online in zip(
-            self.momentum_encoder.parameters(), self.encoder.parameters(), strict=True
-        ):
-            target.lerp_(online.detach(), 1.0 - self.momentum)
-        for target, online in zip(
-            self.momentum_encoder.buffers(), self.encoder.buffers(), strict=True
-        ):
-            target.copy_(online)
-        self.ema_updates.add_(1)
+        """Update the EMA teacher after a successful optimizer step in training."""
+        if self.training:
+            # Dtype conversion can round the wrapper's coefficient buffer to 1.
+            self.backbone.update_teacher(ema_coefficient=self.momentum)
+            self.ema_updates.add_(1)
 
     def _after_optimizer_step(self, *_: object) -> None:
         """A skipped GradScaler step never invokes this optimizer hook."""
         self.update_momentum_encoder()
 
-    def configure_optimizers(self) -> torch.optim.Optimizer:
-        """Return Adam over online parameters with one post-step EMA hook."""
-        if self.callbacks_modules:
-            raise RuntimeError(
-                "COSTAR uses one optimizer; optimizer-owning callbacks are unsupported."
-            )
-        parameters = list(self.encoder.parameters()) + list(self.predictor.parameters())
+    def _make_adam(self, parameters: Iterable[nn.Parameter]) -> torch.optim.Adam:
+        teacher_parameters = set(self.momentum_encoder.parameters())
         optimizer = torch.optim.Adam(
-            parameters, lr=self.lr, weight_decay=self.weight_decay
+            (param for param in parameters if param not in teacher_parameters),
+            lr=self.lr,
+            weight_decay=self.weight_decay,
         )
         optimizer.register_step_post_hook(self._after_optimizer_step)
         return optimizer
 
-    def training_step(
-        self, batch: dict[str, Any], batch_idx: int
-    ) -> dict[str, torch.Tensor]:
-        """Log losses weighted by valid-prefix count and return callback state."""
-        state = self(batch, stage="fit")
-        losses = {f"train/{k}": v for k, v in state.items() if k.startswith("loss")}
-        self.log_dict(
-            losses,
-            on_step=True,
-            on_epoch=True,
-            batch_size=state["prediction"].shape[0] // 2,
-        )
-        return state
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        """Restore optimizer-step progress from pre-refactor Lightning checkpoints."""
+        super().on_load_checkpoint(checkpoint)
+        if "encoder.input_projection.weight" not in checkpoint["state_dict"]:
+            return
+        fit_loop = checkpoint.get("loops", {}).get("fit_loop", {})
+        automatic = fit_loop.get("epoch_loop.automatic_optimization.optim_progress", {})
+        step_progress = automatic.get("optimizer", {}).get("step")
+        if step_progress is not None:
+            fit_loop["epoch_loop.manual_optimization.optim_step_progress"] = (
+                step_progress
+            )
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
+        # The original checkpoint layout stored each encoder at the model root.
+        old_encoder = prefix + "encoder."
+        if old_encoder + "input_projection.weight" in state_dict:
+            old_prefixes = {
+                old_encoder: prefix + "backbone.student.",
+                prefix + "momentum_encoder.": prefix + "backbone.teacher.",
+            }
+            for name in tuple(state_dict):
+                for old, new in old_prefixes.items():
+                    if name.startswith(old):
+                        state_dict[new + name[len(old) :]] = state_dict.pop(name)
+                        break
+            for name, coefficient in self.backbone.named_buffers(recurse=False):
+                state_dict[prefix + "backbone." + name] = coefficient
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
 def _valid_prefix_mask(

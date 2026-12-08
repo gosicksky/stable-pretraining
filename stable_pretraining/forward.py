@@ -7,6 +7,7 @@ logic for each method and can be specified in YAML configs or Python code.
 Available forward functions:
     - ``supervised`` — standard supervised training
     - ``simclr`` — SimCLR contrastive learning
+    - ``costar_forward`` — COSTAR contrastive learning over history prefixes
     - ``byol`` — BYOL momentum self-distillation
     - ``vicreg`` — VICReg variance-invariance-covariance regularization
     - ``barlow_twins`` — Barlow Twins cross-correlation alignment
@@ -161,6 +162,14 @@ def costar_forward(
     )
     # Cumulative valid counts locate endpoints without re-encoding.
     embedding = online_first["history"][lengths.cumsum(dim=0) - 1]
+    trainer = getattr(self, "_trainer", None)
+    if trainer is not None and trainer.training:
+        self.log_dict(
+            {f"train/{name}": value for name, value in losses.items()},
+            on_step=True,
+            on_epoch=True,
+            batch_size=predictions_first["history"].shape[0],
+        )
     return {
         **losses,
         "embedding": embedding,

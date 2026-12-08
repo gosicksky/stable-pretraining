@@ -28,6 +28,11 @@ Each dataset will be stored in its own subdirectory (e.g., `cifar10/`, `imagenet
 
 ## Running Benchmarks
 
+### MIMIC-III COSTAR
+
+See the [MIMIC-III COSTAR benchmark](mimic3/costar/README.md) for preparation,
+training, counterfactual evaluation, and the reported five-seed results.
+
 ### CIFAR-10 Benchmarks
 
 ```bash
