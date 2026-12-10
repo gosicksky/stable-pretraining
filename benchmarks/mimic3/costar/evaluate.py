@@ -11,7 +11,15 @@ from typing import Any
 
 from . import data
 from .common import numerical_environment, read_json, require, write_json
-from .evaluation import ARMS, HORIZONS, REPORT_HORIZONS, STAGES, counterfactual, restore
+from .evaluation import (
+    ARMS,
+    HORIZONS,
+    REPORT_HORIZONS,
+    SSL_METHOD,
+    STAGES,
+    counterfactual,
+    restore,
+)
 
 SEEDS = data.PUBLISHED_SEEDS
 IDENTITY = ("seed", "budget", "arm", "stage")
@@ -51,6 +59,10 @@ def evaluate(run: Path, device: str) -> None:
     """
     output = run / "evaluation" / "evaluation.json"
     require(not output.exists(), f"Evaluation already exists: {output}")
+    require(
+        read_json(run / "protocol.json").get("ssl_method") == SSL_METHOD,
+        "Expected training outputs from the native COSTAR benchmark.",
+    )
     checkpoints = {
         (seed, "full", arm, stage): run
         / f"seed{seed}"

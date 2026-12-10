@@ -1,17 +1,19 @@
 # COSTAR on MIMIC-III
 
-This benchmark compares random encoder initialization with COSTAR pretraining on
-the five published MIMIC-III synthetic cohorts for seeds 17, 43, 44, 91, and 95.
+This benchmark compares random encoder initialization with `spt.COSTAR`
+pretraining on the five published MIMIC-III synthetic cohorts for seeds 17,
+43, 44, 91, and 95.
 Both arms use all source-training labels and the same 10% target-training subset.
 
-## Reported counterfactual RMSE
+## Counterfactual RMSE
 
-| Target-domain evaluation | Without SSL | With SSL pretraining | Relative RMSE change |
+| Target-domain evaluation | Without SSL | With `spt.COSTAR` pretraining | Relative RMSE change |
 |---|---:|---:|---:|
-| Zero-shot | 0.52925 ± 0.08948 | 0.52479 ± 0.09116 | −0.842% |
-| After target fine-tuning | 0.52540 ± 0.09206 | 0.52423 ± 0.08975 | −0.223% |
+| Zero-shot | 0.52725 ± 0.09028 | 0.52539 ± 0.09448 | −0.352% |
+| After target fine-tuning | 0.52744 ± 0.09194 | 0.52582 ± 0.09370 | −0.308% |
 
-Each cell reports the mean and sample standard deviation across the five seeds.
+RMSE values are means ± sample standard deviations across the five seeds.
+Relative changes are computed from the group means.
 For each run, the metric averages the first six horizon RMSEs in standardized
 outcome units. Each horizon uses
 `sqrt((SSE_y1 + SSE_y2) / valid_origin_count)`. Horizon 1 uses the one-step
@@ -19,8 +21,7 @@ intervention cases, and horizons 2–11 use the sequential cases. Evaluation
 saves the per-outcome squared-error totals and valid-origin counts for all
 eleven horizons.
 
-The populations were previously examined and can share underlying clinical
-patients across simulation seeds. The table describes these five paired runs.
+The cohorts can share underlying clinical patients across simulation seeds.
 
 ## Prepare, train, and evaluate
 
@@ -41,8 +42,7 @@ python -m benchmarks.mimic3.costar.evaluate summarize \
   --evaluation /path/to/run/evaluation/evaluation.json
 ```
 
-The benchmark defaults to a single device and float32. The table gives the
-batch and chunk sizes used for the reported runs.
+The benchmark defaults to a single device and float32.
 
 | Stage | Batch or chunk size |
 |---|---:|
@@ -51,21 +51,22 @@ batch and chunk sizes used for the reported runs.
 | Validation and counterfactual history encoding | 128 patients |
 | Counterfactual scoring | 1,024 intervention cases |
 
-Training retains incomplete batches. All training stages used Adam with
-learning rate 0.001, zero weight decay, and patience 20. SSL allowed 200 epochs
-and transferred the LAST online encoder. Supervised source and target stages
-allowed 100 epochs each and selected the complete encoder and prediction head
-using factual validation. The target fine-tuning stage started from that
-arm's selected source model.
+Training retains incomplete batches. All stages use Adam with a learning rate
+of 0.001, zero weight decay, and early-stopping patience of 20. SSL allows 200
+epochs and transfers the last online encoder. The five seeds completed 45, 37,
+200, 35, and 44 SSL epochs, respectively. Source training and target fine-tuning
+each allow 100 epochs and select the encoder and prediction head using factual
+validation loss. Target fine-tuning starts from the same arm's selected source
+model.
 
-The reported run reused completed SSL checkpoints for seeds 17, 43, and 44 and
-trained SSL for seeds 91 and 95. The training command runs all five seeds and
-can resume an interrupted run with the same output directory and arguments.
-Evaluation scores the source and target checkpoints for each arm using the
-same data catalog as training.
+The training command pretrains `spt.COSTAR` for all five seeds. It uses the
+method's history pooling, contrastive loss, and optimizer-step EMA updates.
+SSL validation evaluates the contrastive loss with dropout disabled and leaves
+the teacher unchanged. Both supervised arms use the same history pooling and
+prediction head architecture. An interrupted run can resume with the same
+output directory and arguments.
 
-The training recipe uses cached clinical inputs at `X_(j+1)`, previous treatments `A_(j-1)`,
-and observed outcomes `Y_j`. It pools the three feature groups equally,
-scales InfoNCE by `2 * temperature`, and updates the EMA teacher during
-training and validation forwards.
-[COSTAR reference implementation](https://github.com/google-research/google-research/tree/master/COSTAR).
+The pre-generated cohort histories contain cached covariates at `X_(j+1)`,
+previous treatments `A_(j-1)`, and observed outcomes `Y_j`. Evaluation scores
+the source and target checkpoints for each arm using the same data catalog as
+training.

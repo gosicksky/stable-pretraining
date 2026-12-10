@@ -1,250 +1,12 @@
-"""COSTAR pooling, augmentation, and prediction head used in the MIMIC-III runs."""
+"""Outcome prediction and masked losses for the MIMIC-III benchmark."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-import math
-from typing import Any
 
-import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
-
-from stable_pretraining.losses.costar import COSTARLoss
-from stable_pretraining.methods.costar import COSTAREncoder
-
-
-class GroupPooling(nn.Module):
-    """Weight the X/A/Y group means equally; apply dropout only to history."""
-
-    def __init__(
-        self,
-        covariate_dim: int,
-        treatment_dim: int,
-        outcome_dim: int,
-        dropout: float = 0.1,
-    ) -> None:
-        super().__init__()
-        self.group_sizes = (covariate_dim, treatment_dim, outcome_dim)
-        if any(
-            isinstance(n, bool) or not isinstance(n, int) or n < 1
-            for n in self.group_sizes
-        ):
-            raise ValueError("MIMIC requires three nonempty feature groups.")
-        self.history_dropout = nn.Dropout(dropout)
-
-    def forward(
-        self,
-        tokens: torch.Tensor,
-        valid_mask: torch.Tensor | None = None,
-    ) -> dict[str, torch.Tensor]:
-        if tokens.ndim != 4 or tokens.shape[2] != sum(self.group_sizes):
-            raise ValueError("Expected tokens [B,T,X+A+Y,D].")
-        if valid_mask is not None:
-            tokens = tokens.masked_fill(~valid_mask[:, :, None, None], 0.0)
-        x, a, y = (part.mean(2) for part in tokens.split(self.group_sizes, 2))
-        return {
-            "covariate": x,
-            "treatment": a,
-            "outcome": y,
-            "history": self.history_dropout((y + a + x) / 3.0),
-        }
-
-
-class HistoryAugmentation(nn.Module):
-    """Fresh NumPy gates and CPU Torch noises, drawn in X/Y/A feature order."""
-
-    def __init__(
-        self,
-        covariate_dim: int,
-        treatment_dim: int,
-        outcome_dim: int,
-        probability: float = 0.5,
-        sigma: float = 0.5,
-    ) -> None:
-        super().__init__()
-        self.group_sizes = (covariate_dim, treatment_dim, outcome_dim)
-        if min(self.group_sizes) < 1 or not 0 <= probability <= 1 or sigma < 0:
-            raise ValueError("Invalid MIMIC augmentation configuration.")
-        self.probability, self.sigma = probability, sigma
-
-    def forward(
-        self,
-        history: torch.Tensor,
-        valid_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if history.ndim != 3 or history.shape[-1] != sum(self.group_sizes):
-            raise ValueError("Expected history [B,T,X+A+Y].")
-        if valid_mask is not None:
-            history = history.masked_fill(~valid_mask[..., None], 0.0)
-        x, a, y = history.split(self.group_sizes, -1)
-        joined = torch.cat((x, y, a), -1)
-        width = joined.shape[-1]
-        # Keep the release CPU random stream even when the input is on CUDA.
-        if np.random.random() <= self.probability:
-            factor = 1.0 + self.sigma * torch.randn(width, device="cpu")
-            joined = joined * factor.to(history.device)
-        if np.random.random() <= self.probability:
-            offset = self.sigma * torch.randn(width, device="cpu")
-            joined = joined + offset.to(history.device)
-        if np.random.random() <= self.probability:
-            noise = self.sigma * torch.randn(joined.shape, device="cpu")
-            joined = joined + noise.to(history.device)
-        nx, na, ny = self.group_sizes
-        x, y, a = joined.split((nx, ny, na), -1)
-        return torch.cat((x, a, y), -1)
-
-
-class GitHubCOSTAR(nn.Module):
-    """Run the repository encoder with release pooling, loss scaling and forward EMA."""
-
-    def __init__(self, configuration: Mapping[str, Any]) -> None:
-        super().__init__()
-        self.hparams = dict(configuration)
-        names = (
-            "covariate_dim",
-            "treatment_dim",
-            "outcome_dim",
-            "static_dim",
-            "d_model",
-            "num_heads",
-            "num_layers",
-            "max_relative_distance",
-            "ffn_hidden_dim",
-            "dropout",
-        )
-        encoder_args = {name: configuration[name] for name in names}
-        self.encoder = COSTAREncoder(**encoder_args)
-        # A fresh second allocation preserves the released construction order.
-        self.momentum_encoder = COSTAREncoder(**encoder_args)
-        self.momentum_encoder.load_state_dict(self.encoder.state_dict(), strict=True)
-        self.momentum_encoder.requires_grad_(False)
-        groups = tuple(configuration[n] for n in names[:3])
-        self.pooling = GroupPooling(*groups, configuration["dropout"])
-        self.momentum_pooling = GroupPooling(*groups, configuration["dropout"])
-        width = configuration["d_model"]
-        hidden = configuration.get("predictor_hidden_dim", 2 * width)
-        self.predictor = nn.Sequential(
-            nn.Linear(width, hidden),
-            nn.ReLU(),
-            nn.Linear(hidden, width),
-        )
-        strengths = tuple(
-            configuration.get(n, 0.5) for n in ("scale_std", "shift_std", "jitter_std")
-        )
-        if len(set(strengths)) != 1:
-            raise ValueError("The GitHub profile uses one augmentation sigma.")
-        self.augmentation = HistoryAugmentation(
-            *groups,
-            configuration.get("augmentation_probability", 0.5),
-            strengths[0],
-        )
-        self.costar_loss = COSTARLoss(configuration.get("temperature", 1.0))
-        self.momentum = float(configuration.get("momentum", 0.99))
-        self.lr = float(configuration.get("lr", 0.001))
-        self.weight_decay = float(configuration.get("weight_decay", 0.0))
-        if not math.isfinite(self.momentum) or not 0 <= self.momentum < 1:
-            raise ValueError("Invalid EMA momentum.")
-        self.register_buffer("ema_updates", torch.zeros((), dtype=torch.long))
-
-    @torch.no_grad()
-    def update_momentum_encoder(self) -> None:
-        """Update the teacher immediately before encoding its comparison keys."""
-        for teacher, online in zip(
-            self.momentum_encoder.parameters(),
-            self.encoder.parameters(),
-            strict=True,
-        ):
-            teacher.copy_(self.momentum * teacher + (1.0 - self.momentum) * online)
-        for teacher, online in zip(
-            self.momentum_encoder.buffers(),
-            self.encoder.buffers(),
-            strict=True,
-        ):
-            teacher.copy_(online)
-        self.ema_updates.add_(1)
-
-    @staticmethod
-    def _codes(
-        encoder: nn.Module,
-        pooling: nn.Module,
-        history: torch.Tensor,
-        static: torch.Tensor,
-        mask: torch.Tensor | None,
-    ) -> dict[str, torch.Tensor]:
-        tokens, _ = encoder(history, static, mask)
-        return {
-            name: value.flatten(0, 1) if mask is None else value[mask]
-            for name, value in pooling(tokens, mask).items()
-        }
-
-    def forward(
-        self,
-        batch: Mapping[str, torch.Tensor],
-        stage: str = "fit",
-    ) -> dict[str, torch.Tensor]:
-        """Compute stochastic SSL; eval/no_grad still updates teacher EMA once."""
-        if stage not in {"fit", "train", "validate", "val", "test"}:
-            raise ValueError("Unsupported SSL stage.")
-        history, static = batch["dynamic_history"], batch["static_features"]
-        mask = batch.get("valid_mask")
-        first = self.augmentation(history, mask)
-        second = self.augmentation(history, mask)
-        codes1 = self._codes(self.encoder, self.pooling, first, static, mask)
-        predictions1 = {name: self.predictor(value) for name, value in codes1.items()}
-        codes2 = self._codes(self.encoder, self.pooling, second, static, mask)
-        predictions2 = {name: self.predictor(value) for name, value in codes2.items()}
-        with torch.no_grad():
-            self.update_momentum_encoder()
-            keys1 = self._codes(
-                self.momentum_encoder,
-                self.momentum_pooling,
-                first,
-                static,
-                mask,
-            )
-            keys2 = self._codes(
-                self.momentum_encoder,
-                self.momentum_pooling,
-                second,
-                static,
-                mask,
-            )
-        factor = 2.0 * self.costar_loss.temperature
-        losses = {
-            name: value * factor
-            for name, value in self.costar_loss(
-                predictions1,
-                predictions2,
-                keys1,
-                keys2,
-            ).items()
-        }
-        lengths = (
-            mask.sum(1, dtype=torch.long)
-            if mask is not None
-            else torch.full(
-                (history.shape[0],),
-                history.shape[1],
-                device=history.device,
-                dtype=torch.long,
-            )
-        )
-        return {
-            **losses,
-            "embedding": codes1["history"][lengths.cumsum(0) - 1],
-            "prediction": torch.cat((predictions1["history"], predictions2["history"])),
-            "target": torch.cat((keys2["history"], keys1["history"])),
-        }
-
-    def configure_optimizers(self) -> torch.optim.Optimizer:
-        """Create Adam with no EMA optimizer hook."""
-        return torch.optim.Adam(
-            [*self.encoder.parameters(), *self.predictor.parameters()],
-            lr=self.lr,
-            weight_decay=self.weight_decay,
-        )
 
 
 class OutcomeHead(nn.Module):
@@ -316,12 +78,12 @@ class OutcomeHead(nn.Module):
 
 
 class OutcomeModel(nn.Module):
-    """Attach the released additive head to the repository encoder."""
+    """Attach the additive outcome head to COSTAR history representations."""
 
     def __init__(
         self,
-        encoder: COSTAREncoder,
-        pooling: GroupPooling,
+        encoder: nn.Module,
+        pooling: nn.Module,
         d_model: int = 36,
         treatment_dim: int = 3,
         outcome_dim: int = 2,
@@ -330,10 +92,6 @@ class OutcomeModel(nn.Module):
         dropout: float = 0.0,
     ) -> None:
         super().__init__()
-        if not isinstance(encoder, COSTAREncoder) or not isinstance(
-            pooling, GroupPooling
-        ):
-            raise TypeError("Reuse the repository encoder and GitHub group pooling.")
         self.encoder, self.pooling = encoder, pooling
         self.head = OutcomeHead(
             d_model,

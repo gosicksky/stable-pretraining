@@ -13,6 +13,9 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
+import stable_pretraining as spt
+from stable_pretraining.optim import create_optimizer
+
 from . import data
 from .common import (
     finite_gradients,
@@ -28,7 +31,7 @@ from .common import (
     tensor_state,
     write_json,
 )
-from .components import GitHubCOSTAR, OutcomeModel, weighted_loss
+from .components import OutcomeModel, weighted_loss
 from .evaluation import (
     ARMS,
     CONFIG,
@@ -36,6 +39,7 @@ from .evaluation import (
     PATIENCE,
     SSL_BATCH_SIZE,
     SSL_MAX_EPOCHS,
+    SSL_METHOD,
     STAGES,
     SUPERVISED_BATCH_SIZE,
     SUPERVISED_MAX_EPOCHS,
@@ -161,7 +165,7 @@ def _fit(
 
 
 def pretrain(
-    model: GitHubCOSTAR,
+    model: spt.COSTAR,
     bundle: data.DataBundle,
     output: Path,
     seed: int,
@@ -170,7 +174,7 @@ def pretrain(
     """Train source SSL and keep its last online encoder for supervision.
 
     Args:
-        model: Reference COSTAR model.
+        model: Library COSTAR model.
         bundle: Prepared source and target data for this seed.
         output: Directory for the SSL checkpoint and learning curve.
         seed: Published run seed.
@@ -185,9 +189,11 @@ def pretrain(
         bundle.ssl("source_train"), SSL_BATCH_SIZE, seed=1001 + seed, shuffle=True
     )
     validation = bundle.ssl("source_val")
-    return _fit(
+    report = _fit(
         model,
-        model.configure_optimizers(),
+        create_optimizer(
+            model.parameters(with_callbacks=False), model.optim["optimizer"]
+        ),
         train_loader,
         lambda batch: model(batch, stage="fit")["loss"],
         lambda: ssl_validation(model, validation, seed, device),
@@ -196,6 +202,7 @@ def pretrain(
         stage="ssl",
         device=device,
     )
+    return {**report, "ema_updates": model.ema_updates.item()}
 
 
 def supervise(
@@ -249,6 +256,7 @@ def train(run: Path, device: str) -> None:
     """
     seeds = data.PUBLISHED_SEEDS
     protocol = {
+        "ssl_method": SSL_METHOD,
         "ssl_config": CONFIG,
         "seeds": list(seeds),
         "ssl_max_epochs": SSL_MAX_EPOCHS,

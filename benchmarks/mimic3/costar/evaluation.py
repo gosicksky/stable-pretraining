@@ -7,13 +7,15 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from torch import nn
+
+import stable_pretraining as spt
 
 from .common import evaluation, loader, move, require
-from .components import GitHubCOSTAR, OutcomeModel, loss_statistics, weighted_loss
+from .components import OutcomeModel, loss_statistics, weighted_loss
 from .data import iter_mimic_counterfactual_chunks, load_mimic_counterfactual_base
 
 INPUT_KEYS = ("dynamic_history", "static_features", "valid_mask")
+SSL_METHOD = "spt.COSTAR"
 ARMS = ("random", "ssl")
 STAGES = ("source", "target")
 HORIZONS = 11
@@ -79,13 +81,13 @@ def _counterfactual_metrics(sums: torch.Tensor, counts: torch.Tensor) -> dict[st
     }
 
 
-def base_model() -> GitHubCOSTAR:
-    """Construct the SSL model using the recorded benchmark configuration.
+def base_model() -> spt.COSTAR:
+    """Construct the repository's COSTAR model using the benchmark configuration.
 
     Returns:
-        A newly initialized GitHub-profile model with encoder and pooling.
+        A newly initialized COSTAR model.
     """
-    return GitHubCOSTAR(CONFIG)
+    return spt.COSTAR(**CONFIG)
 
 
 def outcome_model(
@@ -119,13 +121,12 @@ def outcome_model(
 
 
 def ssl_validation(
-    model: nn.Module, dataset: Any, seed: int, device: str
+    model: spt.COSTAR, dataset: Any, seed: int, device: str
 ) -> dict[str, float | int]:
-    """Evaluate SSL loss with the reference EMA and augmentation behavior.
+    """Evaluate the native contrastive objective with dropout disabled.
 
     Args:
-        model: SSL model already on the requested device. Validation updates
-            its teacher EMA and advances augmentation RNG streams.
+        model: Native COSTAR model already on the requested device.
         dataset: Source validation dataset yielding SSL history batches.
         seed: Published run seed used to initialize the validation loader.
         device: Device receiving each validation batch.
@@ -133,6 +134,7 @@ def ssl_validation(
     Returns:
         The patient-weighted loss and the number of patients.
     """
+    # Augmentation draws remain on the checkpointed RNG stream.
     training_flags = [(child, child.training) for child in model.modules()]
     total, patients = 0.0, 0
     try:

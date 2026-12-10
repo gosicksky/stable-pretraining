@@ -196,36 +196,6 @@ class COSTAR(Module):
         optimizer.register_step_post_hook(self._after_optimizer_step)
         return optimizer
 
-    def on_load_checkpoint(self, checkpoint: dict) -> None:
-        """Restore optimizer-step progress from pre-refactor Lightning checkpoints."""
-        super().on_load_checkpoint(checkpoint)
-        if "encoder.input_projection.weight" not in checkpoint["state_dict"]:
-            return
-        fit_loop = checkpoint.get("loops", {}).get("fit_loop", {})
-        automatic = fit_loop.get("epoch_loop.automatic_optimization.optim_progress", {})
-        step_progress = automatic.get("optimizer", {}).get("step")
-        if step_progress is not None:
-            fit_loop["epoch_loop.manual_optimization.optim_step_progress"] = (
-                step_progress
-            )
-
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs) -> None:
-        # The original checkpoint layout stored each encoder at the model root.
-        old_encoder = prefix + "encoder."
-        if old_encoder + "input_projection.weight" in state_dict:
-            old_prefixes = {
-                old_encoder: prefix + "backbone.student.",
-                prefix + "momentum_encoder.": prefix + "backbone.teacher.",
-            }
-            for name in tuple(state_dict):
-                for old, new in old_prefixes.items():
-                    if name.startswith(old):
-                        state_dict[new + name[len(old) :]] = state_dict.pop(name)
-                        break
-            for name, coefficient in self.backbone.named_buffers(recurse=False):
-                state_dict[prefix + "backbone." + name] = coefficient
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-
 
 def _valid_prefix_mask(
     valid_mask: torch.Tensor | None,
