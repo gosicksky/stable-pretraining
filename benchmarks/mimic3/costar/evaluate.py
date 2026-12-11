@@ -1,4 +1,4 @@
-"""Score selected MIMIC-III models and summarize counterfactual RMSE."""
+"""Score trained MIMIC-III models and summarize counterfactual RMSE."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ from .evaluation import (
     REPORT_HORIZONS,
     SSL_METHOD,
     STAGES,
+    SUPERVISED_CHECKPOINT_POLICY,
+    TRAINING_BACKEND,
     counterfactual,
     restore,
 )
@@ -29,7 +31,7 @@ def case_key(row: dict[str, Any]) -> tuple[Any, ...]:
     """Identify one seed, budget, initialization arm, and evaluation stage.
 
     Args:
-        row: Saved evaluation or selected-model record.
+        row: Saved evaluation record.
 
     Returns:
         The four-part case identity.
@@ -41,7 +43,7 @@ def check_cases(rows: list[dict[str, Any]]) -> None:
     """Require each of the twenty paired evaluation cases exactly once.
 
     Args:
-        rows: Saved evaluation or selected-model records.
+        rows: Saved evaluation records.
     """
     expected = {
         (seed, "full", arm, stage) for seed in SEEDS for arm in ARMS for stage in STAGES
@@ -51,7 +53,7 @@ def check_cases(rows: list[dict[str, Any]]) -> None:
 
 
 def evaluate(run: Path, device: str) -> None:
-    """Score the selected source and target checkpoints for each pair of runs.
+    """Score the validation-selected source and target models.
 
     Args:
         run: Directory containing the training outputs.
@@ -59,9 +61,15 @@ def evaluate(run: Path, device: str) -> None:
     """
     output = run / "evaluation" / "evaluation.json"
     require(not output.exists(), f"Evaluation already exists: {output}")
+    protocol = read_json(run / "protocol.json")
     require(
-        read_json(run / "protocol.json").get("ssl_method") == SSL_METHOD,
-        "Expected training outputs from the native COSTAR benchmark.",
+        protocol.get("ssl_method") == SSL_METHOD
+        and protocol.get("training_backend") == TRAINING_BACKEND,
+        "Expected training outputs from the COSTAR benchmark run with spt.Manager.",
+    )
+    require(
+        protocol.get("supervised_checkpoint") == SUPERVISED_CHECKPOINT_POLICY,
+        "Expected source and target checkpoints selected on factual validation loss.",
     )
     checkpoints = {
         (seed, "full", arm, stage): run
@@ -76,7 +84,7 @@ def evaluate(run: Path, device: str) -> None:
     }
     for checkpoint in checkpoints.values():
         if not checkpoint.is_file():
-            raise FileNotFoundError(f"Missing selected checkpoint: {checkpoint}")
+            raise FileNotFoundError(f"Missing benchmark checkpoint: {checkpoint}")
 
     results = []
     for (seed, budget, arm, stage), checkpoint in checkpoints.items():

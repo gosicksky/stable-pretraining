@@ -3,165 +3,182 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
-import math
 import os
 from pathlib import Path
 from typing import Any
 
+import lightning as pl
+from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
+from lightning.pytorch.loggers import CSVLogger
 import torch
-from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 import stable_pretraining as spt
-from stable_pretraining.optim import create_optimizer
 
 from . import data
 from .common import (
-    finite_gradients,
     loader,
-    move,
     numerical_environment,
     read_json,
     require,
-    restore_rng,
-    rng_state,
     save_checkpoint,
     seed_everything,
     tensor_state,
     write_json,
 )
-from .components import OutcomeModel, weighted_loss
+from .components import OutcomeModel
 from .evaluation import (
     ARMS,
     CONFIG,
     COUNTERFACTUAL_CHUNK_SIZE,
-    PATIENCE,
+    HISTORY_BATCH_SIZE,
     SSL_BATCH_SIZE,
     SSL_MAX_EPOCHS,
     SSL_METHOD,
+    SSLValidationLoss,
     STAGES,
     SUPERVISED_BATCH_SIZE,
+    SUPERVISED_CHECKPOINT_POLICY,
     SUPERVISED_MAX_EPOCHS,
-    VALIDATION_BATCH_SIZE,
+    TRAINING_BACKEND,
     base_model,
-    factual_validation,
     outcome_model,
-    ssl_validation,
+    supervised_module,
 )
 
 Batch = dict[str, torch.Tensor]
+SSL_VALIDATION_BATCH_SIZE = 128
+SUPERVISED_VALIDATION_BATCH_SIZE = 128
+VALIDATION_LOSS = "val/loss"
 
 
-def _fit(
-    model: nn.Module,
-    optimizer: torch.optim.Optimizer,
+def _checkpoint_paths(output: Path, name: str) -> list[Path]:
+    # Manager opens a new run directory for each attempt.
+    return sorted(output.glob(f"runs/*/*/*/checkpoints/{name}.ckpt"))
+
+
+def _load_checkpoint(path: Path) -> dict[str, Any]:
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
+def _run_stage(
+    model: spt.Module,
     train_loader: DataLoader,
-    batch_loss: Callable[[Batch], torch.Tensor],
-    validate: Callable[[], dict[str, Any]],
     output: Path,
     *,
+    epochs: int,
     seed: int,
-    stage: str,
     device: str,
+    val_loader: DataLoader | None = None,
+    select_best: bool = False,
+    patience: int | None = None,
+    validation_callback: pl.Callback | None = None,
 ) -> dict[str, Any]:
-    ssl = stage == "ssl"
-    cap = SSL_MAX_EPOCHS if ssl else SUPERVISED_MAX_EPOCHS
-    last_path, best_path = output / "last.pt", output / "best.pt"
-    validation_key = "loss" if ssl else "selection_loss"
-    curve = []
-    best, best_epoch, bad, epoch = float("inf"), 0, 0, 0
-    if last_path.exists():
-        checkpoint = torch.load(last_path, map_location="cpu", weights_only=True)
-        require(
-            checkpoint["seed"] == seed and checkpoint["stage"] == stage,
-            "Checkpoint belongs to another seed or stage.",
+    last_path = max(
+        _checkpoint_paths(output, "last"),
+        key=lambda path: path.stat().st_mtime_ns,
+        default=None,
+    )
+    last = _load_checkpoint(last_path) if last_path else None
+    completed = last["epoch"] + 1 if last else 0
+    best_checkpoint = (
+        ModelCheckpoint(
+            monitor=VALIDATION_LOSS,
+            mode="min",
+            filename="best",
+            save_top_k=1,
+            save_on_train_epoch_end=True,
+            enable_version_counter=False,
         )
-        model.load_state_dict(checkpoint["state_dict"], strict=True)
-        optimizer.load_state_dict(checkpoint["optimizer"])
-        train_loader.generator.set_state(checkpoint["loader_rng"])
-        restore_rng(checkpoint["rng"])
-        curve, epoch = checkpoint["curve"], checkpoint["epoch"]
-        best, best_epoch, bad = (
-            checkpoint["best_loss"],
-            checkpoint["best_epoch"],
-            checkpoint["bad_epochs"],
+        if select_best
+        else None
+    )
+    early_stop = (
+        EarlyStopping(
+            monitor=VALIDATION_LOSS,
+            mode="min",
+            patience=patience,
+            check_on_train_epoch_end=True,
         )
-        write_json(output / "curve.json", curve)
-        # Recover if the last checkpoint was saved just before the best checkpoint.
-        if not ssl and epoch == best_epoch:
-            save_checkpoint(best_path, checkpoint)
-        print(f"Resuming seed={seed} {stage} after epoch {epoch}.", flush=True)
-
-    if bad < PATIENCE:
-        for epoch in range(epoch + 1, cap + 1):
-            model.train()
-            total, patients = 0.0, 0
-            for batch in train_loader:
-                batch = move(batch, device)
-                optimizer.zero_grad(set_to_none=True)
-                loss = batch_loss(batch)
-                require(bool(torch.isfinite(loss)), f"Nonfinite {stage} training loss.")
-                loss.backward()
-                require(
-                    finite_gradients(model), f"Nonfinite {stage} training gradients."
+        if patience is not None
+        else None
+    )
+    stopping_state = (
+        last["callbacks"].get(early_stop.state_key, {}) if last and early_stop else {}
+    )
+    patience_reached = (
+        early_stop is not None
+        and stopping_state.get("wait_count", 0) >= early_stop.patience
+    )
+    if completed < epochs and not patience_reached:
+        target = torch.device(device)
+        checkpoint = ModelCheckpoint(
+            filename="last",
+            save_top_k=1,
+            save_on_train_epoch_end=True,
+            enable_version_counter=False,
+        )
+        spt.set(
+            cache_dir=str(output.resolve()),
+            requeue_checkpoint=False,
+            default_callbacks={"env_dump": False},
+            default_loggers={"registry": False},
+        )
+        trainer = pl.Trainer(
+            accelerator="gpu" if target.type == "cuda" else target.type,
+            devices=[target.index]
+            if target.type == "cuda" and target.index is not None
+            else 1,
+            max_epochs=epochs,
+            callbacks=[
+                callback
+                for callback in (
+                    validation_callback,
+                    early_stop,
+                    best_checkpoint,
+                    checkpoint,
                 )
-                optimizer.step()
-                count = len(batch["valid_mask"])
-                total += float(loss.detach()) * count
-                patients += count
+                if callback is not None
+            ],
+            logger=CSVLogger(output, name="metrics"),
+            default_root_dir=output,
+            precision="32-true",
+            num_sanity_val_steps=0,
+            limit_val_batches=1.0 if val_loader is not None else 0,
+        )
+        spt.Manager(
+            trainer=trainer,
+            module=model,
+            data=spt.data.DataModule(train=train_loader, val=val_loader),
+            seed=seed,
+            ckpt_path=str(last_path.resolve()) if last_path else None,
+            weights_only=False,
+        )()
+        last = _load_checkpoint(Path(checkpoint.dirpath) / "last.ckpt")
+        completed = last["epoch"] + 1
 
-            validation = validate()
-            value = validation[validation_key]
-            require(math.isfinite(value), f"Nonfinite {stage} validation loss.")
-            improved = value < best
-            if improved:
-                best, best_epoch, bad = value, epoch, 0
-            else:
-                bad += 1
-            train_loss = total / patients
-            curve.append(
-                {"epoch": epoch, "train_loss": train_loss, "validation": validation}
-            )
-            checkpoint = {
-                "seed": seed,
-                "stage": stage,
-                "epoch": epoch,
-                "state_dict": tensor_state(model),
-                "optimizer": optimizer.state_dict(),
-                "loader_rng": train_loader.generator.get_state(),
-                "rng": rng_state(),
-                "curve": curve,
-                "best_epoch": best_epoch,
-                "best_loss": best,
-                "bad_epochs": bad,
-            }
-            save_checkpoint(last_path, checkpoint)
-            if improved and not ssl:
-                save_checkpoint(best_path, checkpoint)
-            write_json(output / "curve.json", curve)
-            print(
-                f"seed={seed} {output.parent.name}/{stage} epoch={epoch}/{cap} "
-                f"train={train_loss:.6f} val={value:.6f} best={best_epoch} "
-                f"patience={bad}/{PATIENCE}",
-                flush=True,
-            )
-            if bad >= PATIENCE:
-                break
-
-    if not ssl:
-        checkpoint = torch.load(best_path, map_location="cpu", weights_only=True)
-        model.load_state_dict(checkpoint["state_dict"], strict=True)
-    return {
-        "seed": seed,
-        "stage": stage,
-        "completed_epochs": epoch,
-        "selected_epoch": epoch if ssl else best_epoch,
-        "selection": "LAST" if ssl else "complete_model_BEST",
-        "best_epoch": best_epoch,
-        "best_loss": best,
-        "stopping_reason": "patience" if bad >= PATIENCE else "epoch_cap",
+    selected = last
+    report = {
+        "completed_epochs": completed,
+        "selected_epoch": completed,
+        "selection": "LAST",
     }
+    if best_checkpoint is not None:
+        # Manager gives each resume attempt its own checkpoint directory.
+        key = best_checkpoint.state_key
+        best_files = _checkpoint_paths(output, "best")
+        require(bool(best_files), f"No validation checkpoint found in {output}.")
+        selected = min(
+            map(_load_checkpoint, best_files),
+            key=lambda state: float(state["callbacks"][key]["best_model_score"]),
+        )
+        report.update(
+            selected_epoch=selected["epoch"] + 1,
+            selection=SUPERVISED_CHECKPOINT_POLICY,
+            validation_loss=float(selected["callbacks"][key]["best_model_score"]),
+        )
+    model.load_state_dict(selected["state_dict"], strict=True)
+    return report
 
 
 def pretrain(
@@ -170,37 +187,31 @@ def pretrain(
     output: Path,
     seed: int,
     device: str,
+    *,
+    epochs: int = SSL_MAX_EPOCHS,
+    patience: int | None = None,
 ) -> dict[str, Any]:
-    """Train source SSL and keep its last online encoder for supervision.
-
-    Args:
-        model: Library COSTAR model.
-        bundle: Prepared source and target data for this seed.
-        output: Directory for the SSL checkpoint and learning curve.
-        seed: Published run seed.
-        device: PyTorch device.
-
-    Returns:
-        Training and checkpoint selection metadata.
-    """
-    seed_everything(1000 + seed)
-    model.to(device)
-    train_loader = loader(
-        bundle.ssl("source_train"), SSL_BATCH_SIZE, seed=1001 + seed, shuffle=True
-    )
-    validation = bundle.ssl("source_val")
-    report = _fit(
+    """Train source SSL and keep its last online encoder for supervision."""
+    report = _run_stage(
         model,
-        create_optimizer(
-            model.parameters(with_callbacks=False), model.optim["optimizer"]
+        loader(
+            bundle.ssl("source_train"), SSL_BATCH_SIZE, seed=1001 + seed, shuffle=True
         ),
-        train_loader,
-        lambda batch: model(batch, stage="fit")["loss"],
-        lambda: ssl_validation(model, validation, seed, device),
         output,
-        seed=seed,
-        stage="ssl",
+        epochs=epochs,
+        seed=1000 + seed,
         device=device,
+        val_loader=(
+            loader(
+                bundle.ssl("source_val"),
+                SSL_VALIDATION_BATCH_SIZE,
+                seed=6000 + seed,
+            )
+            if patience is not None
+            else None
+        ),
+        patience=patience,
+        validation_callback=SSLValidationLoss() if patience is not None else None,
     )
     return {**report, "ema_updates": model.ema_updates.item()}
 
@@ -213,61 +224,77 @@ def supervise(
     seed: int,
     stage: str,
     device: str,
+    *,
+    epochs: int = SUPERVISED_MAX_EPOCHS,
+    patience: int | None = None,
 ) -> dict[str, Any]:
-    """Train one supervised stage and load the complete validation-best model.
-
-    Args:
-        model: Outcome model with the encoder and prediction head.
-        dataset: Factual training data for this stage.
-        validation: Factual validation data for checkpoint selection.
-        output: Directory for the stage checkpoints and learning curve.
-        seed: Published run seed.
-        stage: Source or target supervised stage.
-        device: PyTorch device.
-
-    Returns:
-        Training and checkpoint selection metadata.
-    """
-    require(stage in STAGES, "Invalid supervised stage.")
+    """Train one supervised stage and export its validation-best outcome model."""
     stage_seed = (3000 if stage == "source" else 4000) + seed
-    seed_everything(stage_seed)
-    model.to(device)
-    return _fit(
-        model,
-        torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=0.0),
-        loader(dataset, SUPERVISED_BATCH_SIZE, seed=stage_seed + 1, shuffle=True),
-        lambda batch: weighted_loss(
-            model(batch), batch["target"], batch["target_mask"]
-        ),
-        lambda: factual_validation(model, validation, device),
-        output,
-        seed=seed,
-        stage=stage,
-        device=device,
+    module = supervised_module(
+        model, lr=CONFIG["lr"], weight_decay=CONFIG["weight_decay"]
     )
+    report = _run_stage(
+        module,
+        loader(dataset, SUPERVISED_BATCH_SIZE, seed=stage_seed + 1, shuffle=True),
+        output,
+        epochs=epochs,
+        seed=stage_seed,
+        device=device,
+        val_loader=loader(
+            validation, SUPERVISED_VALIDATION_BATCH_SIZE, seed=stage_seed + 2
+        ),
+        select_best=True,
+        patience=patience,
+    )
+    save_checkpoint(output / "best.pt", {"state_dict": tensor_state(model)})
+    return report
 
 
-def train(run: Path, device: str) -> None:
+def train(
+    run: Path,
+    device: str,
+    *,
+    ssl_epochs: int = SSL_MAX_EPOCHS,
+    supervised_epochs: int = SUPERVISED_MAX_EPOCHS,
+    patience: int | None = None,
+) -> None:
     """Train all five paired seeds.
 
     Args:
         run: Output directory. Reuse it to resume an interrupted run.
         device: Single PyTorch device used for model training.
+        ssl_epochs: Number of source SSL pretraining epochs.
+        supervised_epochs: Number of epochs for each supervised stage.
+        patience: Validation epochs without improvement before stopping a stage.
     """
+    if ssl_epochs < 1:
+        raise ValueError("SSL epochs must be positive.")
+    if supervised_epochs < 1:
+        raise ValueError("Supervised epochs must be positive.")
+    if patience is not None and patience < 1:
+        raise ValueError("Patience must be positive.")
     seeds = data.PUBLISHED_SEEDS
     protocol = {
         "ssl_method": SSL_METHOD,
+        "training_backend": TRAINING_BACKEND,
         "ssl_config": CONFIG,
         "seeds": list(seeds),
-        "ssl_max_epochs": SSL_MAX_EPOCHS,
-        "max_epochs": SUPERVISED_MAX_EPOCHS,
-        "patience": PATIENCE,
+        "ssl_max_epochs": ssl_epochs,
+        "max_epochs": supervised_epochs,
         "ssl_batch_size": SSL_BATCH_SIZE,
         "supervised_batch_size": SUPERVISED_BATCH_SIZE,
-        "validation_batch_size": VALIDATION_BATCH_SIZE,
+        "supervised_checkpoint": SUPERVISED_CHECKPOINT_POLICY,
+        "supervised_validation_batch_size": SUPERVISED_VALIDATION_BATCH_SIZE,
+        "history_batch_size": HISTORY_BATCH_SIZE,
         "counterfactual_chunk_size": COUNTERFACTUAL_CHUNK_SIZE,
         "device": device,
     }
+    if patience is not None:
+        protocol.update(
+            patience=patience,
+            ssl_validation="source_val_loss",
+            ssl_validation_batch_size=SSL_VALIDATION_BATCH_SIZE,
+        )
     protocol_path = run / "protocol.json"
     require(not (run / "development.json").exists(), "Training is already complete.")
     if protocol_path.exists():
@@ -284,7 +311,15 @@ def train(run: Path, device: str) -> None:
         initial_encoder = tensor_state(base.encoder)
         seed_everything(2000 + seed)
         initial_head = tensor_state(outcome_model(initial_encoder).head)
-        ssl = pretrain(base, bundle, output / "ssl", seed, device)
+        ssl = pretrain(
+            base,
+            bundle,
+            output / "ssl",
+            seed,
+            device,
+            epochs=ssl_epochs,
+            patience=patience,
+        )
         ssl_encoder = tensor_state(base.encoder)
         del base
 
@@ -301,6 +336,8 @@ def train(run: Path, device: str) -> None:
                     seed,
                     stage,
                     device,
+                    epochs=supervised_epochs,
+                    patience=patience,
                 )
                 for stage in STAGES
             }
@@ -314,11 +351,40 @@ def main() -> None:
     parser.add_argument("--data-catalog", type=Path, required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--ssl-epochs",
+        type=int,
+        default=SSL_MAX_EPOCHS,
+        help=f"SSL pretraining epochs (default {SSL_MAX_EPOCHS})",
+    )
+    parser.add_argument(
+        "--supervised-epochs",
+        type=int,
+        default=SUPERVISED_MAX_EPOCHS,
+        help=f"Epochs per supervised stage (default {SUPERVISED_MAX_EPOCHS})",
+    )
+    parser.add_argument(
+        "--patience",
+        type=int,
+        help="Stop each stage after this many validation epochs without improvement",
+    )
     args = parser.parse_args()
+    if args.ssl_epochs < 1:
+        parser.error("--ssl-epochs must be positive")
+    if args.supervised_epochs < 1:
+        parser.error("--supervised-epochs must be positive")
+    if args.patience is not None and args.patience < 1:
+        parser.error("--patience must be positive")
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     numerical_environment()
     data.configure_catalog(args.data_catalog)
-    train(args.run_dir.resolve(), args.device)
+    train(
+        args.run_dir.resolve(),
+        args.device,
+        ssl_epochs=args.ssl_epochs,
+        supervised_epochs=args.supervised_epochs,
+        patience=args.patience,
+    )
 
 
 if __name__ == "__main__":

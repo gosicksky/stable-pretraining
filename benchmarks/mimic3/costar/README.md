@@ -12,8 +12,12 @@ Both arms use all source-training labels and the same 10% target-training subset
 | Zero-shot | 0.52725 ± 0.09028 | 0.52539 ± 0.09448 | −0.352% |
 | After target fine-tuning | 0.52744 ± 0.09194 | 0.52582 ± 0.09370 | −0.308% |
 
+The epoch caps were 200 for SSL and 100 for each supervised stage, with
+patience 20 at every stage. SSL ran for 45, 37, 200, 35, and 44 epochs in seed
+order. Source training reached 100 epochs for both arms, and target
+fine-tuning stopped after 31–50 epochs.
+
 RMSE values are means ± sample standard deviations across the five seeds.
-Relative changes are computed from the group means.
 For each run, the metric averages the first six horizon RMSEs in standardized
 outcome units. Each horizon uses
 `sqrt((SSE_y1 + SSE_y2) / valid_origin_count)`. Horizon 1 uses the one-step
@@ -35,36 +39,35 @@ cohort, plus space for the exported arrays.
 python -m benchmarks.mimic3.costar.prepare \
   --archive /path/to/all_needed_data.tar.gz --output /path/to/prepared
 python -m benchmarks.mimic3.costar.train \
-  --data-catalog /path/to/prepared/catalog.json --run-dir /path/to/run --device cuda
+  --data-catalog /path/to/prepared/catalog.json --run-dir /path/to/run --device cuda \
+  --ssl-epochs 200 --supervised-epochs 100 --patience 20
 python -m benchmarks.mimic3.costar.evaluate evaluate \
   --data-catalog /path/to/prepared/catalog.json --run-dir /path/to/run --device cuda
 python -m benchmarks.mimic3.costar.evaluate summarize \
   --evaluation /path/to/run/evaluation/evaluation.json
 ```
 
-The benchmark defaults to a single device and float32.
-
 | Stage | Batch or chunk size |
 |---|---:|
 | SSL training | 64 patients |
 | Source and target supervised training | 32 patients |
-| Validation and counterfactual history encoding | 128 patients |
+| SSL and supervised validation | 128 patients |
+| Counterfactual history encoding | 128 patients |
 | Counterfactual scoring | 1,024 intervention cases |
 
-Training retains incomplete batches. All stages use Adam with a learning rate
-of 0.001, zero weight decay, and early-stopping patience of 20. SSL allows 200
-epochs and transfers the last online encoder. The five seeds completed 45, 37,
-200, 35, and 44 SSL epochs, respectively. Source training and target fine-tuning
-each allow 100 epochs and select the encoder and prediction head using factual
-validation loss. Target fine-tuning starts from the same arm's selected source
-model.
+All stages run through `spt.Manager` on a single device in float32, using Adam
+with a learning rate of 0.001 and zero weight decay. Training retains incomplete
+batches. The SSL stage monitors contrastive loss on the source validation split
+and transfers the final `spt.COSTAR` online encoder.
+During source training and target fine-tuning, both arms validate every epoch
+on the same factual validation split for that domain. Zero-shot evaluation and
+target fine-tuning use each arm's source checkpoint with the lowest
+patient-weighted validation loss. Target evaluation uses each arm's checkpoint
+with the lowest target validation loss.
 
-The training command pretrains `spt.COSTAR` for all five seeds. It uses the
-method's history pooling, contrastive loss, and optimizer-step EMA updates.
-SSL validation evaluates the contrastive loss with dropout disabled and leaves
-the teacher unchanged. Both supervised arms use the same history pooling and
-prediction head architecture. An interrupted run can resume with the same
-output directory and arguments.
+Both supervised arms use the same history pooling and prediction head
+architecture. Reuse the output directory and arguments to resume an
+interrupted run.
 
 The pre-generated cohort histories contain cached covariates at `X_(j+1)`,
 previous treatments `A_(j-1)`, and observed outcomes `Y_j`. Evaluation scores

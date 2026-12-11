@@ -1,32 +1,33 @@
-"""Model setup, validation, and counterfactual scoring for MIMIC-III."""
+"""Model setup and counterfactual scoring for MIMIC-III."""
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Any
 
+import lightning as pl
 import torch
 
 import stable_pretraining as spt
 
-from .common import evaluation, loader, move, require
+from .common import evaluation, move, require
 from .components import OutcomeModel, loss_statistics, weighted_loss
 from .data import iter_mimic_counterfactual_chunks, load_mimic_counterfactual_base
 
 INPUT_KEYS = ("dynamic_history", "static_features", "valid_mask")
 SSL_METHOD = "spt.COSTAR"
+TRAINING_BACKEND = "spt.Manager"
+SUPERVISED_CHECKPOINT_POLICY = "best_validation"
 ARMS = ("random", "ssl")
 STAGES = ("source", "target")
 HORIZONS = 11
 REPORT_HORIZONS = 6
 SSL_BATCH_SIZE = 64
 SUPERVISED_BATCH_SIZE = 32
-VALIDATION_BATCH_SIZE = 128
+HISTORY_BATCH_SIZE = 128
 COUNTERFACTUAL_CHUNK_SIZE = 1024
-SSL_MAX_EPOCHS = 200
+SSL_MAX_EPOCHS = 50
 SUPERVISED_MAX_EPOCHS = 100
-PATIENCE = 20
 
 CONFIG = {
     "covariate_dim": 25,
@@ -90,6 +91,30 @@ def base_model() -> spt.COSTAR:
     return spt.COSTAR(**CONFIG)
 
 
+class SSLValidationLoss(pl.Callback):
+    """Measure the native COSTAR contrastive objective on held-out histories."""
+
+    def on_validation_batch_end(
+        self,
+        trainer: pl.Trainer,
+        pl_module: pl.LightningModule,
+        outputs: Any,
+        batch: dict[str, torch.Tensor],
+        batch_idx: int,
+        dataloader_idx: int = 0,
+    ) -> None:
+        # COSTAR's validation stage emits clean embeddings. Its fit objective
+        # provides the contrastive loss inside Lightning's evaluation context.
+        loss = pl_module(batch, stage="fit")["loss"]
+        pl_module.log(
+            "val/loss",
+            loss,
+            on_step=False,
+            on_epoch=True,
+            batch_size=len(batch["valid_mask"]),
+        )
+
+
 def outcome_model(
     encoder_state: dict[str, torch.Tensor] | None = None,
     head_state: dict[str, torch.Tensor] | None = None,
@@ -120,72 +145,57 @@ def outcome_model(
     return model
 
 
-def ssl_validation(
-    model: spt.COSTAR, dataset: Any, seed: int, device: str
-) -> dict[str, float | int]:
-    """Evaluate the native contrastive objective with dropout disabled.
+def _supervised_forward(
+    self: spt.Module, batch: dict[str, torch.Tensor], stage: str
+) -> dict[str, torch.Tensor]:
+    prediction = self.outcome_model(batch)
+    loss = weighted_loss(prediction, batch["target"], batch["target_mask"])
+    if stage in ("fit", "validate"):
+        self.log(
+            "train/loss" if stage == "fit" else "val/loss",
+            loss,
+            on_step=False,
+            on_epoch=True,
+            batch_size=len(batch["valid_mask"]),
+        )
+    return {"loss": loss}
+
+
+def supervised_module(
+    model: OutcomeModel, *, lr: float = 0.001, weight_decay: float = 0.0
+) -> spt.Module:
+    """Wrap a factual outcome model for supervised training and validation.
 
     Args:
-        model: Native COSTAR model already on the requested device.
-        dataset: Source validation dataset yielding SSL history batches.
-        seed: Published run seed used to initialize the validation loader.
-        device: Device receiving each validation batch.
+        model: Outcome model to train in place.
+        lr: Constant Adam learning rate.
+        weight_decay: Adam weight decay.
 
     Returns:
-        The patient-weighted loss and the number of patients.
+        Training module that registers the outcome model and logs
+        patient-weighted training and validation losses per epoch.
     """
-    # Augmentation draws remain on the checkpointed RNG stream.
-    training_flags = [(child, child.training) for child in model.modules()]
-    total, patients = 0.0, 0
-    try:
-        model.eval()
-        with torch.no_grad():
-            for batch in loader(dataset, VALIDATION_BATCH_SIZE, seed=6000 + seed):
-                batch = move(batch, device)
-                result = model(batch, stage="fit")
-                count = len(batch["valid_mask"])
-                value = float(result["loss"])
-                require(math.isfinite(value), "Nonfinite SSL validation loss.")
-                total += value * count
-                patients += count
-    finally:
-        for child, training in training_flags:
-            child.training = training
-    return {"loss": total / patients, "patients": patients}
-
-
-def factual_validation(
-    model: OutcomeModel, dataset: Any, device: str
-) -> dict[str, float | int]:
-    """Evaluate factual outcomes using the recorded checkpoint selector.
-
-    Args:
-        model: Outcome model already on the requested device.
-        dataset: Factual dataset with standardized targets and target masks.
-        device: Device receiving each validation batch.
-
-    Returns:
-        The patient-weighted loss and the number of patients.
-    """
-    total, patients = 0.0, 0
-    with evaluation(model):
-        for batch in loader(dataset, VALIDATION_BATCH_SIZE, seed=7000):
-            batch = move(batch, device)
-            prediction = model(batch)
-            value = float(
-                weighted_loss(prediction, batch["target"], batch["target_mask"])
-            )
-            count = len(batch["valid_mask"])
-            total += value * count
-            patients += count
-    return {"selection_loss": total / patients, "patients": patients}
+    return spt.Module(
+        forward=_supervised_forward,
+        outcome_model=model,
+        hparams={},
+        optim={
+            "optimizer": {
+                "type": "Adam",
+                "lr": lr,
+                "weight_decay": weight_decay,
+                "exclude_bias_norm": False,
+            },
+            "scheduler": {"type": "ConstantLR", "factor": 1.0},
+        },
+    )
 
 
 def restore(path: Path, device: str) -> OutcomeModel:
-    """Restore a complete selected model for counterfactual inference.
+    """Restore an outcome model for counterfactual inference.
 
     Args:
-        path: Path to the selected outcome-model checkpoint.
+        path: Path to the saved outcome-model checkpoint.
         device: Device on which to place the restored model.
 
     Returns:
@@ -201,7 +211,7 @@ def counterfactual(model: OutcomeModel, device: str, seed: int) -> dict[str, Any
     """Evaluate counterfactual outcomes with separate mode-specific caches.
 
     Args:
-        model: Selected outcome model already on the requested device.
+        model: Trained outcome model already on the requested device.
         device: Device used for history encoding and outcome prediction.
         seed: Published cohort seed resolved through the configured catalog.
 
@@ -215,10 +225,10 @@ def counterfactual(model: OutcomeModel, device: str, seed: int) -> dict[str, Any
         for mode in ("one_step", "sequential"):
             base = load_mimic_counterfactual_base(seed=seed, mode=mode)
             histories, masks = [], []
-            for start in range(0, len(base["dynamic_history"]), VALIDATION_BATCH_SIZE):
+            for start in range(0, len(base["dynamic_history"]), HISTORY_BATCH_SIZE):
                 batch = move(
                     {
-                        key: value[start : start + VALIDATION_BATCH_SIZE]
+                        key: value[start : start + HISTORY_BATCH_SIZE]
                         for key, value in base.items()
                         if key in INPUT_KEYS
                     },

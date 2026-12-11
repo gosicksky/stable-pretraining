@@ -163,64 +163,6 @@ def move(batch: dict[str, torch.Tensor], device: str) -> dict[str, torch.Tensor]
     return {key: value.to(device, non_blocking=True) for key, value in batch.items()}
 
 
-def finite_gradients(module: nn.Module) -> bool:
-    """Check that every existing parameter gradient is finite.
-
-    Args:
-        module: Module whose gradients are inspected.
-
-    Returns:
-        True if all existing gradients are finite, including when none exist.
-    """
-    return all(
-        bool(torch.isfinite(p.grad).all())
-        for p in module.parameters()
-        if p.grad is not None
-    )
-
-
-def rng_state() -> dict[str, Any]:
-    """Capture Python, NumPy, and PyTorch CPU and CUDA random states.
-
-    Returns:
-        A checkpoint-compatible state mapping accepted by restore_rng.
-    """
-    numpy = np.random.get_state()
-    return {
-        "cpu": torch.get_rng_state(),
-        "cuda": torch.cuda.get_rng_state_all(),
-        "python": random.getstate(),
-        "numpy": {
-            "algorithm": numpy[0],
-            "keys": torch.from_numpy(numpy[1].astype(np.int64)),
-            "position": numpy[2],
-            "has_gauss": numpy[3],
-            "cached_gaussian": numpy[4],
-        },
-    }
-
-
-def restore_rng(state: dict[str, Any]) -> None:
-    """Restore the random generator states captured by rng_state.
-
-    Args:
-        state: Previously captured random generator state mapping.
-    """
-    torch.set_rng_state(state["cpu"])
-    torch.cuda.set_rng_state_all(state["cuda"])
-    random.setstate(state["python"])
-    numpy = state["numpy"]
-    np.random.set_state(
-        (
-            numpy["algorithm"],
-            numpy["keys"].numpy().astype(np.uint32),
-            numpy["position"],
-            numpy["has_gauss"],
-            numpy["cached_gaussian"],
-        )
-    )
-
-
 @contextmanager
 def evaluation(module: nn.Module) -> Iterator[None]:
     """Evaluate without gradients while preserving modes and PyTorch RNG state.
